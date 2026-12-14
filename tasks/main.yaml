@@ -13,19 +13,19 @@
   failed_when: not(create_gitea_repo.status == 201 or create_gitea_repo.status == 422 or create_gitea_repo.status == 403 or create_gitea_repo.status == 409)
   when: internal_repo == '1'
 
-- name: get the ansible_env on nosudo to find the user's home dir
+- name: get the ansible_env on nosudo to find the deploy user's home dir
   setup:
     filter: ansible_env
-  become_user: "{{ run_as_user }}"
+  become_user: "{{ deploy_user }}"
 
 - name: Create the .ssh directory
   file:
     path: "{{ ssh_key_location | default(ansible_facts.env.HOME + '/.ssh', true) }}"
     state: directory
-  become_user: "{{ run_as_user }}"
+  become_user: "{{ deploy_user }}"
 
 # Add any hosts that submodules might come from via SSH - e.g. github
-- name: Add keys to web user known_hosts
+- name: Add keys to deploy user known_hosts
   known_hosts:
     name: "{{ item.host }}"
     key: "{{ item.key }}"
@@ -35,13 +35,13 @@
     - { host: "git.megaphonetech.com", key: "git.megaphonetech.com ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBLuEP2fW8Eycdbeo0XWihr63zj6yCTcCjxh4C4i3c8p2O44mKRjVhxOSSBQQxZNUKeJYAGTuWh+EPW71KADzXv0=" }
     - { host: "git.megaphonetech.com", key: "git.megaphonetech.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJoN1UsqLqucSJo4dSum6Xy2qCrlutDAu3wPdprAL4w" }
     - { host: "github.com", key: "github.com ssh-rsa AAAAB3NzaC1yc2EAAAABIwAAAQEAq2A7hRGmdnm9tUDbO9IDSwBK6TbQa+PXYPCPy6rbTrTtw7PHkccKrpp0yVhp5HdEIcKr6pLlVDBfOLX9QUsyCOV0wzfjIJNlGEYsdlLJizHhbn2mUjvSAHQqZETYP81eFzLQNnPHt4EVVUh7VfDESU84KezmD5QlWpXLmvU31/yMf+Se8xhHTvKSCZIFImWwoG6mbUoWf9nzpIoaSjB+weqqUUmpaaasXVal72J+UX2B+2RPW3RcT0eOzQgqlJL3RKrTJvdsjE3JEAvGq3lGHSZXy28G3skua2SmVi/w4yCE6gbODqnTWlg7+wC604ydGXA8VJiS5ap43JXiUFFAaQ==" }
-  become_user: "{{ run_as_user }}"
+  become_user: "{{ deploy_user }}"
 
-- name: Get the web user's SSH key
+- name: Get the deploy user's SSH key
   slurp:
     src: "{{ ssh_key_location | default(ansible_facts.env.HOME + '/.ssh', true) }}/id_ed25519.pub"
   register: key
-  become_user: "{{ run_as_user }}"
+  become_user: "{{ deploy_user }}"
 
 # Gitea thinks the key exists if the title matches an existing key.
 # So we hash the key to add to the title.
@@ -56,7 +56,7 @@
     method: POST
     body_format: json
     body:
-      title: "{{ run_as_user + '@' + inventory_hostname_short + ' ' + key_md5 }}"
+      title: "{{ deploy_user + '@' + inventory_hostname_short + ' ' + key_md5 }}"
       key: "{{ key['content'] | b64decode }}"
       read_only: "{{ (env == 'Dev') | ternary(false, true) }}"
     headers:
@@ -65,4 +65,60 @@
   register: gitea_result
   changed_when: gitea_result.status == 201
   failed_when: gitea_result.status != 201 and not (gitea_result.json is defined and gitea_result.json.message is defined and gitea_result.json.message is search("This key has already been added"))
-  become_user: "{{ run_as_user }}"
+  become_user: "{{ deploy_user }}"
+
+# --- Retire the PHP user's key once the deploy user owns the repo ---------
+# PHP runs as run_as_user, and on Dev its deploy key can push. Once the repo
+# belongs to the deploy user, run_as_user no longer needs git access. Until
+# site-permissions has moved ownership, git still runs as run_as_user, so the
+# key stays. site-gitea runs before site-permissions, so the key is retired
+# on the run after the one that moves ownership.
+
+- name: Check who owns the git repo
+  ansible.builtin.stat:
+    path: "{{ gitroot }}/.git"
+  register: _sg_git_dir
+  when: deploy_user != run_as_user
+
+- name: Decide whether to retire the PHP user's key
+  ansible.builtin.set_fact:
+    _sg_retire_old_key: "{{ deploy_user != run_as_user and (_sg_git_dir.stat.pw_name | default('')) == deploy_user }}"
+
+- name: Read the PHP user's old public key
+  ansible.builtin.slurp:
+    src: "/home/{{ run_as_user }}/.ssh/id_ed25519.pub"
+  register: _sg_old_key
+  failed_when: false
+  when: _sg_retire_old_key
+
+- name: Remove the PHP user's key from Gitea
+  when: _sg_retire_old_key and internal_repo == '1' and _sg_old_key.content is defined
+  block:
+    - name: List the repo's deploy keys on Gitea
+      ansible.builtin.uri:
+        url: "https://git.megaphonetech.com/api/v1/repos/{{ git_repo_owner }}/{{ git_repo_name }}/keys?limit=50"
+        headers:
+          Authorization: token {{ lookup('community.general.passwordstore', 'megaphone/gitea/api') }}
+      register: _sg_repo_keys
+
+    # Match on the key itself (Gitea drops the comment), not the title.
+    - name: Delete the PHP user's deploy key on Gitea
+      ansible.builtin.uri:
+        url: "https://git.megaphonetech.com/api/v1/repos/{{ git_repo_owner }}/{{ git_repo_name }}/keys/{{ item.id }}"
+        method: DELETE
+        status_code: 204
+        headers:
+          Authorization: token {{ lookup('community.general.passwordstore', 'megaphone/gitea/api') }}
+      loop: "{{ _sg_repo_keys.json | selectattr('key', 'search', (_sg_old_key.content | b64decode).split()[1] | regex_escape) | list }}"
+      loop_control:
+        label: "{{ item.title }}"
+      changed_when: true
+
+- name: Delete the PHP user's old key pair
+  ansible.builtin.file:
+    path: "/home/{{ run_as_user }}/.ssh/{{ item }}"
+    state: absent
+  loop:
+    - id_ed25519
+    - id_ed25519.pub
+  when: _sg_retire_old_key
